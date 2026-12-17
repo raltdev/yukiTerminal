@@ -27,6 +27,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GITHUB_TOKEN"))
           Write-Host "::add-mask::$b64"
           $extraHeader = "http.https://github.com/.extraheader=AUTHORIZATION: basic $b64"
@@ -36,8 +37,11 @@ jobs:
           git remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
 
           if ($env:EVENT_NAME -eq 'pull_request') {
+            $PSNativeCommandUseErrorActionPreference = $false
             git -c $extraHeader fetch --no-tags --depth=1 origin "refs/pull/$env:PR_NUMBER/merge"
-            if ($LASTEXITCODE -ne 0) {
+            $mergeExit = $LASTEXITCODE
+            $PSNativeCommandUseErrorActionPreference = $true
+            if ($mergeExit -ne 0) {
               Write-Host "Merge ref unavailable; falling back to PR head ref."
               git -c $extraHeader fetch --no-tags --depth=1 origin "refs/pull/$env:PR_NUMBER/head"
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -57,12 +61,21 @@ jobs:
 
       - name: Restore dependencies
         shell: pwsh
-        run: dotnet restore
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet restore
 
       - name: Build (Release)
         shell: pwsh
-        run: dotnet build -c Release --no-restore
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet build -c Release --no-restore
 
       - name: Run tests (Release)
         shell: pwsh
-        run: dotnet test -c Release --no-build --nologo
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet test -c Release --no-build --nologo

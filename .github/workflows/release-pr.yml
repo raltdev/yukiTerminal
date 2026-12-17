@@ -61,13 +61,14 @@ jobs:
             echo "Create and push a version tag on \`main\` (e.g. \`git tag v0.2.0 && git push origin v0.2.0\`) to trigger the automated Windows x64 Release build."
           } > /tmp/release-pr-body.md
 
-          EXISTING_PR="$(gh pr list --base main --head dev --state open --json number --jq '.[0].number // empty')"
+          EXISTING_PR="$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$GITHUB_REPOSITORY_OWNER:dev" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$EXISTING_PR" ]; then
             echo "Updating existing Release PR #$EXISTING_PR"
-            gh pr edit "$EXISTING_PR" --body-file /tmp/release-pr-body.md
+            gh pr edit "$EXISTING_PR" --repo "$GITHUB_REPOSITORY" --body-file /tmp/release-pr-body.md
           else
             echo "Creating new Release PR (dev -> main)"
             gh pr create \
+              --repo "$GITHUB_REPOSITORY" \
               --base main \
               --head dev \
               --title "chore(release): promote dev to main" \
