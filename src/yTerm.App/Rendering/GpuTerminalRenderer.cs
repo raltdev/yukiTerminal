@@ -38,6 +38,11 @@ public sealed class GpuTerminalRenderer : IDisposable
     private readonly IDWriteFactory _dwriteFactory;
 
     private ID2D1HwndRenderTarget? _renderTarget;
+
+    // Cached offscreen scene (everything except blinking cursor + toast overlays).
+    private ID2D1BitmapRenderTarget? _sceneTarget;
+    private ID2D1Bitmap? _sceneBitmap;
+    private bool _sceneValid;
     private readonly Dictionary<uint, ID2D1SolidColorBrush> _brushCache = new();
 
     private IDWriteTextFormat? _regularFont;
@@ -79,12 +84,14 @@ public sealed class GpuTerminalRenderer : IDisposable
             float dpi = 96f * _dpiScale;
             _renderTarget.SetDpi(dpi, dpi);
         }
+        DisposeScene();
     }
 
     public void Resize(int pixelWidth, int pixelHeight)
     {
         _pixelWidth = Math.Max(1, pixelWidth);
         _pixelHeight = Math.Max(1, pixelHeight);
+        DisposeScene();
 
         if (_renderTarget is not null)
         {
@@ -228,7 +235,18 @@ public sealed class GpuTerminalRenderer : IDisposable
         return null;
     }
 
-    public void Render(
+    /// <summary>
+    /// Presents a frame. The expensive part (status bar, every pane grid, borders, inactive cursors)
+    /// is rendered into a cached offscreen "scene" bitmap only when <paramref name="sceneDirty"/> is set
+    /// (or the cache was lost). Cheap overlays (blinking active cursor, toast) are composited on top of
+    /// the cached bitmap every frame, so a cursor blink costs one bitmap blit + one rectangle instead of
+    /// re-laying-out and re-rasterizing every glyph on screen.
+    /// </summary>
+    /// <returns>
+    /// <c>true</c> if the frame was presented (or there was nothing to draw); <c>false</c> if presentation
+    /// was skipped (window occluded / device lost) and the caller should keep the frame pending.
+    /// </returns>
+    public bool Render(
         MuxSession<TerminalPane> session,
         int sessionIndex,
         int sessionCount,
@@ -236,11 +254,12 @@ public sealed class GpuTerminalRenderer : IDisposable
         TerminalConfig config,
         bool cursorBlinkVisible,
         bool prefixActive,
-        string? toastMessage)
+        string? toastMessage,
+        bool sceneDirty = true)
     {
         if (_disposed || session.ActiveWindow is null)
         {
-            return;
+            return true;
         }
 
         if (_renderTarget is null)
@@ -248,14 +267,172 @@ public sealed class GpuTerminalRenderer : IDisposable
             CreateRenderTarget(_pixelWidth, _pixelHeight);
             if (_renderTarget is null)
             {
-                return;
+                return false;
             }
         }
 
         var rt = _renderTarget;
+
+        // Fully covered or minimized: presenting would be pure wasted GPU work.
+        if ((rt.CheckWindowState() & WindowState.Occluded) != 0)
+        {
+            return false;
+        }
+
         float dipW = _pixelWidth / _dpiScale;
 
+        if (!EnsureSceneTarget(rt))
+        {
+            // Offscreen cache unavailable: fall back to drawing everything straight to the window.
+            rt.BeginDraw();
+            DrawScene(rt, session, sessionIndex, sessionCount, layouts, config, prefixActive, dipW);
+            DrawOverlays(rt, layouts, config, cursorBlinkVisible, toastMessage, dipW);
+            return FinishWindowDraw(rt);
+        }
+
+        if (sceneDirty || !_sceneValid)
+        {
+            var scene = _sceneTarget!;
+            scene.BeginDraw();
+            DrawScene(scene, session, sessionIndex, sessionCount, layouts, config, prefixActive, dipW);
+            var sceneResult = scene.EndDraw();
+            if (sceneResult.Failure)
+            {
+                _sceneValid = false;
+                if (sceneResult == ResultCode.RecreateTarget)
+                {
+                    RecreateRenderTarget();
+                }
+                return false;
+            }
+            _sceneValid = true;
+        }
+
         rt.BeginDraw();
+        rt.DrawBitmap(_sceneBitmap!, 1f, BitmapInterpolationMode.NearestNeighbor);
+        DrawOverlays(rt, layouts, config, cursorBlinkVisible, toastMessage, dipW);
+        return FinishWindowDraw(rt);
+    }
+
+    private bool FinishWindowDraw(ID2D1HwndRenderTarget rt)
+    {
+        var result = rt.EndDraw();
+        if (result == ResultCode.RecreateTarget)
+        {
+            RecreateRenderTarget();
+            return false;
+        }
+        return true;
+    }
+
+    private bool EnsureSceneTarget(ID2D1HwndRenderTarget rt)
+    {
+        if (_sceneTarget is not null && _sceneBitmap is not null)
+        {
+            return true;
+        }
+
+        DisposeScene();
+        try
+        {
+            // Same DIP size / DPI as the window target, opaque format so ClearType keeps working.
+            _sceneTarget = rt.CreateCompatibleRenderTarget(
+                null,
+                null,
+                new PixelFormat(Vortice.DXGI.Format.B8G8R8A8_UNorm, AlphaMode.Ignore),
+                CompatibleRenderTargetOptions.None);
+            _sceneTarget.TextAntialiasMode = Vortice.Direct2D1.TextAntialiasMode.Cleartype;
+            _sceneBitmap = _sceneTarget.Bitmap;
+            _sceneValid = false;
+            return true;
+        }
+        catch
+        {
+            DisposeScene();
+            return false;
+        }
+    }
+
+    private void DisposeScene()
+    {
+        _sceneBitmap?.Dispose();
+        _sceneBitmap = null;
+        _sceneTarget?.Dispose();
+        _sceneTarget = null;
+        _sceneValid = false;
+    }
+
+    private void DrawOverlays(
+        ID2D1RenderTarget rt,
+        IReadOnlyList<PaneLayout<TerminalPane>> layouts,
+        TerminalConfig config,
+        bool cursorBlinkVisible,
+        string? toastMessage,
+        float dipW)
+    {
+        if (cursorBlinkVisible)
+        {
+            for (int i = 0; i < layouts.Count; i++)
+            {
+                var layout = layouts[i];
+                if (!layout.IsActive)
+                {
+                    continue;
+                }
+
+                var b = layout.Bounds;
+                rt.PushAxisAlignedClip(new Rect(b.X, b.Y, b.Width, b.Height), AntialiasMode.Aliased);
+                lock (layout.Pane.Session.SyncRoot)
+                {
+                    var buffer = layout.Pane.Session.Buffer;
+                    if (buffer.CursorVisible && buffer.ViewportOffset == 0)
+                    {
+                        float pad = config.WindowPaddingWidth;
+                        DrawCursor(rt, buffer, config, b.X + pad, b.Y + pad);
+                    }
+                }
+                rt.PopAxisAlignedClip();
+            }
+        }
+
+        if (!string.IsNullOrEmpty(toastMessage))
+        {
+            DrawToast(rt, toastMessage, config, dipW);
+        }
+    }
+
+    /// <summary>
+    /// True when the active pane currently shows a cursor that a blink phase change would affect.
+    /// Lets the window skip presenting blink frames that would be pixel-identical.
+    /// </summary>
+    public static bool IsActiveCursorDrawable(IReadOnlyList<PaneLayout<TerminalPane>> layouts)
+    {
+        for (int i = 0; i < layouts.Count; i++)
+        {
+            if (!layouts[i].IsActive)
+            {
+                continue;
+            }
+
+            var session = layouts[i].Pane.Session;
+            lock (session.SyncRoot)
+            {
+                return session.Buffer.CursorVisible && session.Buffer.ViewportOffset == 0;
+            }
+        }
+        return false;
+    }
+
+    private void DrawScene(
+        ID2D1RenderTarget rt,
+        MuxSession<TerminalPane> session,
+        int sessionIndex,
+        int sessionCount,
+        IReadOnlyList<PaneLayout<TerminalPane>> layouts,
+        TerminalConfig config,
+        bool prefixActive,
+        float dipW)
+    {
         rt.Clear(ToColor4(config.Background));
 
         DrawStatusBar(rt, session, sessionIndex, sessionCount, config, prefixActive, dipW);
@@ -276,8 +453,7 @@ public sealed class GpuTerminalRenderer : IDisposable
                     layout.Pane.Session.Buffer,
                     b,
                     config,
-                    isActivePane: layout.IsActive,
-                    cursorBlinkVisible: cursorBlinkVisible);
+                    isActivePane: layout.IsActive);
             }
             rt.PopAxisAlignedClip();
 
@@ -291,7 +467,7 @@ public sealed class GpuTerminalRenderer : IDisposable
         }
 
         // Subtle accent top frame when zoomed so the user immediately knows other panes are hidden.
-        if (session.ActiveWindow.Panes.IsZoomed && session.ActiveWindow.Panes.PaneCount > 1)
+        if (session.ActiveWindow is { } activeWindow && activeWindow.Panes.IsZoomed && activeWindow.Panes.PaneCount > 1)
         {
             rt.DrawLine(
                 new Vector2(0, StatusBarHeight + 1f),
@@ -299,21 +475,10 @@ public sealed class GpuTerminalRenderer : IDisposable
                 GetBrush(rt, config.Palette[3]),
                 2f);
         }
-
-        if (!string.IsNullOrEmpty(toastMessage))
-        {
-            DrawToast(rt, toastMessage, config, dipW);
-        }
-
-        var result = rt.EndDraw();
-        if (result == ResultCode.RecreateTarget)
-        {
-            RecreateRenderTarget();
-        }
     }
 
     private void DrawStatusBar(
-        ID2D1HwndRenderTarget rt,
+        ID2D1RenderTarget rt,
         MuxSession<TerminalPane> session,
         int sessionIndex,
         int sessionCount,
@@ -455,12 +620,11 @@ public sealed class GpuTerminalRenderer : IDisposable
     }
 
     private void DrawTerminalGrid(
-        ID2D1HwndRenderTarget rt,
+        ID2D1RenderTarget rt,
         TerminalBuffer buffer,
         LayoutRect paneBounds,
         TerminalConfig config,
-        bool isActivePane,
-        bool cursorBlinkVisible)
+        bool isActivePane)
     {
         float pad = config.WindowPaddingWidth;
         float originX = paneBounds.X + pad;
@@ -564,17 +728,12 @@ public sealed class GpuTerminalRenderer : IDisposable
             }
         }
 
-        // Pass 3: Cursor (solid/blinking for active pane, subtle hollow outline for inactive pane)
+        // Pass 3: Cursor. The active pane's (blinking) cursor is drawn as a per-frame overlay in
+        // DrawOverlays so blinking never invalidates the cached scene; inactive panes get a static
+        // subtle hollow outline baked into the scene.
         if (buffer.CursorVisible && buffer.ViewportOffset == 0)
         {
-            if (isActivePane)
-            {
-                if (cursorBlinkVisible)
-                {
-                    DrawCursor(rt, buffer, config, originX, originY);
-                }
-            }
-            else
+            if (!isActivePane)
             {
                 float cx = originX + (buffer.CursorCol * CellWidth);
                 float cy = originY + (buffer.CursorRow * CellHeight);
@@ -600,7 +759,7 @@ public sealed class GpuTerminalRenderer : IDisposable
     }
 
     private void DrawCursor(
-        ID2D1HwndRenderTarget rt,
+        ID2D1RenderTarget rt,
         TerminalBuffer buffer,
         TerminalConfig config,
         float originX,
@@ -631,7 +790,7 @@ public sealed class GpuTerminalRenderer : IDisposable
         }
     }
 
-    private void DrawToast(ID2D1HwndRenderTarget rt, string message, TerminalConfig config, float dipW)
+    private void DrawToast(ID2D1RenderTarget rt, string message, TerminalConfig config, float dipW)
     {
         if (_uiFont is null)
         {
@@ -708,7 +867,7 @@ public sealed class GpuTerminalRenderer : IDisposable
 
     private static char SanitizeChar(char ch) => ch == '\0' ? ' ' : ch;
 
-    private ID2D1SolidColorBrush GetBrush(ID2D1HwndRenderTarget rt, RgbColor color)
+    private ID2D1SolidColorBrush GetBrush(ID2D1RenderTarget rt, RgbColor color)
     {
         uint key = ((uint)color.R << 16) | ((uint)color.G << 8) | color.B;
         if (!_brushCache.TryGetValue(key, out var brush))
@@ -768,6 +927,7 @@ public sealed class GpuTerminalRenderer : IDisposable
 
     private void RecreateRenderTarget()
     {
+        DisposeScene();
         DisposeBrushes();
         _renderTarget?.Dispose();
         _renderTarget = null;
@@ -801,6 +961,7 @@ public sealed class GpuTerminalRenderer : IDisposable
             return;
         }
         _disposed = true;
+        DisposeScene();
         DisposeBrushes();
         DisposeFonts();
         _renderTarget?.Dispose();
