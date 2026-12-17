@@ -2,87 +2,239 @@ name: Release (Windows x64)
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*.*.*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish (e.g. v0.2.0 or v0.2.0-beta.1)'
-        required: true
+        description: 'Optional SemVer tag (e.g. v0.2.0 or v0.2.0-beta.1). Leave empty to auto-release latest main.'
+        required: false
         type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-windows-x64
   cancel-in-progress: false
 
 jobs:
   publish-release:
-    name: Build, Package & Publish Release
+    name: Build, Tag & Publish Release
     runs-on: windows-latest
 
     steps:
-      - name: Resolve, validate, and checkout release tag (SHA-256 native)
+      - name: Resolve version, validate, and checkout target (SHA-256 native)
         id: meta
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
           EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG.Trim() } else { $env:REF_NAME.Trim() }
-          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
-            throw "Invalid release tag format: '$tag'. Expected SemVer like v0.2.0 or v0.2.0-beta.1."
-          }
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $semverRegex = '^v\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 
           $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GITHUB_TOKEN"))
           Write-Host "::add-mask::$b64"
-          $extraHeader = "http.https://github.com/.extraheader=AUTHORIZATION: basic $b64"
 
           if (Test-Path .git) { Remove-Item -Recurse -Force .git }
           git init --object-format=sha256 --initial-branch=main
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
-          git -c $extraHeader fetch --no-tags --depth=1 origin "refs/tags/$tag"
-          if ($LASTEXITCODE -ne 0) {
-            throw "Failed to fetch tag '$tag' from origin."
-          }
-          git checkout --force FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git config --local "http.https://github.com/.extraheader" "AUTHORIZATION: basic $b64"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          git fetch --tags origin main
+          if ($LASTEXITCODE -ne 0) { throw "Failed to fetch main and tags from origin." }
+
+          $tag = ''
+          $createTag = $false
+          $syncDev = $false
+
+          if ($env:REF_TYPE -eq 'tag') {
+            # Triggered by pushing a manual tag v*.*.*
+            $tag = $env:REF_NAME.Trim()
+            if ($tag -notmatch $semverRegex) {
+              throw "Invalid release tag format: '$tag'. Expected SemVer like v0.2.0 or v0.2.0-beta.1."
+            }
+            git fetch --no-tags origin "refs/tags/$tag"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to fetch tag '$tag' from origin." }
+            git checkout --force FETCH_HEAD
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          elseif ($env:EVENT_NAME -eq 'workflow_dispatch' -and -not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            # Manual dispatch with an explicit tag: use existing tag if present, otherwise tag origin/main.
+            $tag = $env:INPUT_TAG.Trim()
+            if ($tag -notmatch $semverRegex) {
+              throw "Invalid release tag format: '$tag'. Expected SemVer like v0.2.0 or v0.2.0-beta.1."
+            }
+
+            git rev-parse -q --verify "refs/tags/$tag" | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "Tag '$tag' already exists; checking out tag."
+              git checkout --force "refs/tags/$tag"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            else {
+              Write-Host "Tag '$tag' does not exist yet; checking out origin/main to create it after build & tests."
+              git checkout --force origin/main
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $createTag = $true
+              $syncDev = $true
+            }
+          }
+          else {
+            # Automatic release on push to main (or workflow_dispatch with empty tag input).
+            $checkoutTarget = if ($env:EVENT_NAME -eq 'push' -and -not [string]::IsNullOrWhiteSpace($env:TARGET_SHA)) { $env:TARGET_SHA } else { 'origin/main' }
+            git checkout --force $checkoutTarget
+            if ($LASTEXITCODE -ne 0) {
+              git checkout --force origin/main
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+
+            # Check if HEAD already has a SemVer tag pointing to it.
+            $existingHeadTags = @(git tag --points-at HEAD | Where-Object { $_ -match $semverRegex })
+            if ($existingHeadTags.Count -gt 0) {
+              $existingTag = $existingHeadTags[0].Trim()
+              & gh release view $existingTag --repo $env:GITHUB_REPOSITORY *> $null
+              if ($LASTEXITCODE -eq 0 -and $env:EVENT_NAME -eq 'push') {
+                Write-Host "HEAD is already tagged and released as '$existingTag'. Skipping duplicate release."
+                "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+                exit 0
+              }
+              $tag = $existingTag
+              $createTag = $false
+              $syncDev = $true
+            }
+            else {
+              # 1) Honor explicit SemVer in commit subject (e.g. "chore(release): v0.2.0 (#6)").
+              $subject = (git log -n 1 --format=%s HEAD).Trim()
+              if ($subject -match '\b(v\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)\b') {
+                $candidate = $Matches[1]
+                git rev-parse -q --verify "refs/tags/$candidate" *> $null
+                if ($LASTEXITCODE -ne 0) {
+                  $tag = $candidate
+                  Write-Host "Resolved explicit version '$tag' from commit title: $subject"
+                }
+              }
+
+              # 2) Otherwise compute next SemVer automatically from Conventional Commits.
+              if ([string]::IsNullOrEmpty($tag)) {
+                $versions = [System.Collections.Generic.List[version]]::new()
+
+                if (Test-Path 'Directory.Build.props') {
+                  $propsContent = Get-Content 'Directory.Build.props' -Raw
+                  if ($propsContent -match '<Version>(\d+\.\d+\.\d+)</Version>') {
+                    $versions.Add([version]$Matches[1])
+                  }
+                }
+
+                $stableTags = @(git tag -l 'v*' | Where-Object { $_ -match '^v(\d+\.\d+\.\d+)$' })
+                foreach ($st in $stableTags) {
+                  $versions.Add([version]$st.TrimStart('v'))
+                }
+
+                $baseVer = if ($versions.Count -gt 0) { ($versions | Sort-Object | Select-Object -Last 1) } else { [version]'0.1.0' }
+                $baseTag = "v$($baseVer.Major).$($baseVer.Minor).$($baseVer.Build)"
+
+                $logText = ''
+                git rev-parse -q --verify "refs/tags/$baseTag" *> $null
+                if ($LASTEXITCODE -eq 0) {
+                  $logText = (git log "$baseTag..HEAD" --format=%B) -join "`n"
+                }
+                else {
+                  $logText = (git log -n 1 --format=%B HEAD) -join "`n"
+                }
+
+                $bump = 'patch'
+                if ($logText -match '(?m)(BREAKING CHANGE:|^\s*[\*\-]?\s*[a-zA-Z]+(\([^)]+\))?!:)') {
+                  $bump = 'breaking'
+                }
+                elseif ($logText -match '(?m)^\s*[\*\-]?\s*feat(\([^)]+\))?:') {
+                  $bump = 'minor'
+                }
+
+                $maj = $baseVer.Major
+                $min = $baseVer.Minor
+                $pat = $baseVer.Build
+
+                switch ($bump) {
+                  'breaking' {
+                    if ($maj -gt 0) { $maj++; $min = 0; $pat = 0 }
+                    else { $min++; $pat = 0 }
+                  }
+                  'minor' { $min++; $pat = 0 }
+                  default { $pat++ }
+                }
+
+                $tag = "v$maj.$min.$pat"
+                while ($true) {
+                  git rev-parse -q --verify "refs/tags/$tag" *> $null
+                  if ($LASTEXITCODE -ne 0) { break }
+                  $pat++
+                  $tag = "v$maj.$min.$pat"
+                }
+
+                Write-Host "Auto-calculated next tag '$tag' (base=$baseTag, bump=$bump)"
+              }
+
+              $createTag = $true
+              $syncDev = $true
+            }
+          }
+
+          $version = $tag.TrimStart('v')
           $isPrerelease = if ($tag -like '*-*') { 'true' } else { 'false' }
+          $createTagStr = if ($createTag) { 'true' } else { 'false' }
+          $syncDevStr = if ($syncDev) { 'true' } else { 'false' }
+
+          "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Resolved tag=$tag prerelease=$isPrerelease"
+          "create_tag=$createTagStr" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sync_dev=$syncDevStr" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved tag=$tag version=$version prerelease=$isPrerelease create_tag=$createTagStr sync_dev=$syncDevStr"
 
       - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
+        if: steps.meta.outputs.skip != 'true'
+        uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'
 
       - name: Run tests (Release)
+        if: steps.meta.outputs.skip != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           dotnet test -c Release --nologo
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Publish self-contained single-file executable
+        if: steps.meta.outputs.skip != 'true'
         shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           dotnet publish src/yTerm.App -c Release -r win-x64 --self-contained true `
             -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:Version="$env:VERSION" `
             -o publish-stage --nologo
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package clean ZIP and SHA256SUMS.txt
+        if: steps.meta.outputs.skip != 'true'
         shell: pwsh
         env:
           TAG: ${{ steps.meta.outputs.tag }}
@@ -109,7 +261,22 @@ jobs:
           Set-Content -Path (Join-Path $dist 'SHA256SUMS.txt') -Value "$hash  $zipName`n" -NoNewline -Encoding ascii
           Write-Host "Created $zipPath (SHA256: $hash)"
 
-      - name: Create GitHub Release
+      - name: Create and push Git tag
+        if: steps.meta.outputs.skip != 'true' && steps.meta.outputs.create_tag == 'true'
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$env:TAG" -m "yTerm $env:TAG" HEAD
+          git push origin "refs/tags/$env:TAG"
+          Write-Host "Tagged and pushed $env:TAG"
+
+      - name: Create or Update GitHub Release
+        if: steps.meta.outputs.skip != 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -117,16 +284,90 @@ jobs:
           IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
+          $PSNativeCommandUseErrorActionPreference = $false
+
           $zipPath = "dist\yTerm-$($env:TAG)-win-x64.zip"
           $sumsPath = 'dist\SHA256SUMS.txt'
-          $argsList = @(
-            'release', 'create', $env:TAG, $zipPath, $sumsPath,
-            '--title', "yTerm $($env:TAG) (Windows x64)",
-            '--generate-notes'
-          )
-          if ($env:IS_PRERELEASE -eq 'true') {
-            $argsList += '--prerelease'
+
+          & gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $env:TAG already exists; uploading updated assets with --clobber."
+            & gh release upload $env:TAG $zipPath $sumsPath --clobber --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          & gh @argsList
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          else {
+            $argsList = @(
+              'release', 'create', $env:TAG, $zipPath, $sumsPath,
+              '--repo', $env:GITHUB_REPOSITORY,
+              '--title', "yTerm $($env:TAG) (Windows x64)",
+              '--generate-notes'
+            )
+            if ($env:IS_PRERELEASE -eq 'true') {
+              $argsList += '--prerelease'
+            }
+            else {
+              $argsList += '--latest'
+            }
+            & gh @argsList
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Sync dev branch with main
+        if: steps.meta.outputs.skip != 'true' && steps.meta.outputs.sync_dev == 'true'
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          git fetch --no-tags origin main dev
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning::Could not fetch dev branch to sync after release."
+            exit 0
+          }
+
+          $mainSha = (git rev-parse origin/main).Trim()
+          $devSha = (git rev-parse origin/dev).Trim()
+
+          if ($mainSha -eq $devSha) {
+            Write-Host "dev is already aligned with main ($mainSha)."
+            exit 0
+          }
+
+          git merge-base --is-ancestor $devSha $mainSha
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Fast-forwarding dev to main ($mainSha)..."
+            git push origin "$($mainSha):refs/heads/dev"
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::warning::Fast-forward push to dev failed."
+            }
+            exit 0
+          }
+
+          # Squash & Merge / Rebase & Merge case: if trees match, align dev cleanly to main.
+          git diff --quiet $mainSha $devSha
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "dev and main have identical trees after Squash/Rebase merge; aligning dev to main ($mainSha)..."
+            git push --force-with-lease="refs/heads/dev:$devSha" origin "$($mainSha):refs/heads/dev"
+            if ($LASTEXITCODE -eq 0) {
+              exit 0
+            }
+            Write-Host "Force-with-lease rejected; falling back to merge commit into dev..."
+          }
+
+          # New commits landed on dev during release (or force-push blocked): merge main back into dev preserving dev's newer files.
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B dev $devSha
+          git merge --no-edit -X ours $mainSha -m "chore(ci): sync main ($env:TAG) into dev"
+          if ($LASTEXITCODE -eq 0) {
+            git push origin HEAD:refs/heads/dev
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::warning::Merge-back push to dev failed."
+            }
+          }
+          else {
+            git merge --abort *> $null
+            Write-Host "::warning::Automatic merge from main into dev had conflicts; manual sync required."
+          }

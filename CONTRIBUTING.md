@@ -40,8 +40,8 @@ dotnet publish src/yTerm.App -c Release -r win-x64 --self-contained true -p:Publ
 
 ## CI/CD & Release Flow
 
-`yTerm` uses a hybrid GitHub Actions workflow under `.github/workflows/`:
+`yTerm` uses an automated GitHub Actions release pipeline under `.github/workflows/`:
 
 1. **CI (`ci.yml`):** Runs automatically on `pull_request` and `push` to `dev` and `main` on `windows-latest` (`dotnet restore`, `dotnet build -c Release`, `dotnet test -c Release`).
-2. **Release PR (`release-pr.yml`):** On every push to `dev`, automatically opens or updates a single `dev` → `main` Pull Request (`chore(release): promote dev to main`) listing all commits since `main`. **It never auto-merges** — promotions to `main` are always reviewed and merged manually.
-3. **Release (`release.yml`):** Triggered when pushing a SemVer tag (`v*.*.*`) or manually via `workflow_dispatch`. Runs tests, publishes a self-contained single-file `yTerm.exe`, packages only `yTerm.exe`, `config/yterm.conf`, and `themes/*.conf` into `yTerm-<tag>-win-x64.zip` + `SHA256SUMS.txt`, and creates the GitHub Release with `--generate-notes` (marked as `--prerelease` automatically if the tag contains `-`, e.g. `v0.2.0-beta.1`).
+2. **Release PR (`release-pr.yml`):** On every push to `dev`, calculates the next SemVer version from Conventional Commits (`feat:` → minor, `fix:`/`perf:` → patch, `!:`/`BREAKING CHANGE:` → major on `>=1.0` or minor on `0.x`) and opens or updates a single `dev` → `main` Pull Request (`chore(release): vX.Y.Z`) listing all new commits. **It never auto-merges** — promotions to `main` are always reviewed and merged manually (you can also edit the `vX.Y.Z` tag in the PR title before merging to force a specific version such as `v1.0.0`).
+3. **Release (`release.yml`):** Triggered automatically on every push/merge to `main` (as well as manual `v*.*.*` tags or `workflow_dispatch`). Runs tests, publishes a self-contained single-file `yTerm.exe` stamped with `-p:Version`, creates and pushes the Git tag `vX.Y.Z`, packages `yTerm.exe`, `config/yterm.conf`, and `themes/*.conf` into `yTerm-<tag>-win-x64.zip` + `SHA256SUMS.txt`, publishes the GitHub Release (marked as `--prerelease` if the tag contains `-`), and automatically syncs `dev` back with `main` (even after Squash & Merge).

@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Fetch main and dev history (SHA-256 native)
+      - name: Fetch main, dev, and tags (SHA-256 native)
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -31,46 +31,117 @@ jobs:
           rm -rf .git
           git init --object-format=sha256 --initial-branch=main
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${b64}" fetch --no-tags origin main dev
+          git config --local "http.https://github.com/.extraheader" "AUTHORIZATION: basic ${b64}"
+          git fetch --tags origin main dev
 
-      - name: Create or update dev -> main PR
+      - name: Create or update dev -> main Release PR
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          COMMIT_COUNT="$(git rev-list --count origin/main..origin/dev)"
+          EXISTING_PR="$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "${GITHUB_REPOSITORY_OWNER}:dev" --state open --json number --jq '.[0].number // empty')"
+
+          # Guard against false diffs when main received a Squash & Merge from dev.
+          if git diff --quiet origin/main origin/dev; then
+            echo "No file differences between origin/main and origin/dev."
+            if [ -n "$EXISTING_PR" ]; then
+              echo "Closing obsolete Release PR #$EXISTING_PR"
+              gh pr close "$EXISTING_PR" --repo "$GITHUB_REPOSITORY" --comment "Closing automatically because \`dev\` and \`main\` have identical trees."
+            fi
+            exit 0
+          fi
+
+          # Collect only commits in dev whose patch is not already in main.
+          NEW_SHAS="$(git cherry origin/main origin/dev | awk '/^\+/ {print $2}')"
+          if [ -z "$NEW_SHAS" ]; then
+            COMMIT_COUNT="$(git rev-list --count origin/main..origin/dev)"
+            COMMITS="$(git log --pretty=format:'- %s (`%h`)' origin/main..origin/dev)"
+            LOG_MESSAGES="$(git log --format=%B origin/main..origin/dev)"
+          else
+            COMMIT_COUNT="$(printf '%s\n' "$NEW_SHAS" | sed '/^$/d' | wc -l | tr -d ' ')"
+            COMMITS="$(git log --no-walk --pretty=format:'- %s (`%h`)' $NEW_SHAS)"
+            LOG_MESSAGES="$(git log --no-walk --format=%B $NEW_SHAS)"
+          fi
+
           if [ "$COMMIT_COUNT" -eq 0 ]; then
             echo "No new commits in origin/dev compared to origin/main. Skipping PR creation."
             exit 0
           fi
 
-          COMMITS="$(git log --pretty=format:'- %s (`%h`)' origin/main..origin/dev)"
+          # Determine highest base SemVer (X.Y.Z) across existing stable tags and Directory.Build.props.
+          PROPS_VER="$(git show origin/dev:Directory.Build.props 2>/dev/null | sed -n 's:.*<Version>\([0-9]\+\.[0-9]\+\.[0-9]\+\)</Version>.*:\1:p' | head -n 1)"
+          LATEST_VER="$(
+            {
+              [ -n "$PROPS_VER" ] && echo "$PROPS_VER"
+              git tag -l 'v*' | sed -n 's/^v\([0-9]\+\.[0-9]\+\.[0-9]\+\)$/\1/p'
+            } | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1
+          )"
+          if [ -z "$LATEST_VER" ]; then
+            LATEST_VER="0.1.0"
+          fi
+
+          IFS='.' read -r MAJ MIN PAT <<< "$LATEST_VER"
+
+          BUMP="patch"
+          if printf '%s\n' "$LOG_MESSAGES" | grep -Eq '(BREAKING CHANGE:|^[[:space:]*-]*[a-zA-Z]+(\([^)]+\))?!:)'; then
+            BUMP="breaking"
+          elif printf '%s\n' "$LOG_MESSAGES" | grep -Eq '^[[:space:]*-]*feat(\([^)]+\))?:'; then
+            BUMP="minor"
+          fi
+
+          case "$BUMP" in
+            breaking)
+              if [ "$MAJ" -gt 0 ]; then
+                MAJ=$((MAJ + 1)); MIN=0; PAT=0
+              else
+                MIN=$((MIN + 1)); PAT=0
+              fi
+              ;;
+            minor)
+              MIN=$((MIN + 1)); PAT=0
+              ;;
+            *)
+              PAT=$((PAT + 1))
+              ;;
+          esac
+
+          NEXT_TAG="v${MAJ}.${MIN}.${PAT}"
+          while git rev-parse -q --verify "refs/tags/${NEXT_TAG}" >/dev/null 2>&1; do
+            PAT=$((PAT + 1))
+            NEXT_TAG="v${MAJ}.${MIN}.${PAT}"
+          done
+
+          PR_TITLE="chore(release): ${NEXT_TAG}"
+
           {
-            echo "## Promote \`dev\` to \`main\`"
+            echo "## Release \`${NEXT_TAG}\` (\`dev\` → \`main\`)"
             echo ""
             echo "This PR is automatically maintained by GitHub Actions whenever new commits land on \`dev\`."
-            echo "**It will never auto-merge** — please test on Windows and approve/merge manually in 1 click when ready to release."
+            echo "**It will never auto-merge** — review & test on Windows, then merge in 1 click when ready."
             echo ""
-            echo "### Changes since \`main\` ($COMMIT_COUNT commit(s))"
+            echo "### Automated Release on Merge"
+            echo "- Merging this PR into \`main\` automatically builds \`yTerm.exe\` (win-x64 self-contained), tags **\`${NEXT_TAG}\`**, publishes the GitHub Release (\`yTerm-${NEXT_TAG}-win-x64.zip\` + \`SHA256SUMS.txt\`), and syncs \`dev\` with \`main\`."
+            echo "- *(Tip: To force a custom version such as \`v1.0.0\`, edit the \`vX.Y.Z\` tag in this PR's title before merging.)*"
+            echo ""
+            echo "### Changes in this release ($COMMIT_COUNT commit(s))"
             echo ""
             echo "$COMMITS"
-            echo ""
-            echo "### After merging"
-            echo "Create and push a version tag on \`main\` (e.g. \`git tag v0.2.0 && git push origin v0.2.0\`) to trigger the automated Windows x64 Release build."
           } > /tmp/release-pr-body.md
 
-          EXISTING_PR="$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$GITHUB_REPOSITORY_OWNER:dev" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$EXISTING_PR" ]; then
-            echo "Updating existing Release PR #$EXISTING_PR"
-            gh pr edit "$EXISTING_PR" --repo "$GITHUB_REPOSITORY" --body-file /tmp/release-pr-body.md
+            echo "Updating existing Release PR #$EXISTING_PR -> $PR_TITLE"
+            gh pr edit "$EXISTING_PR" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$PR_TITLE" \
+              --body-file /tmp/release-pr-body.md
           else
-            echo "Creating new Release PR (dev -> main)"
+            echo "Creating new Release PR (dev -> main): $PR_TITLE"
             gh pr create \
               --repo "$GITHUB_REPOSITORY" \
               --base main \
               --head dev \
-              --title "chore(release): promote dev to main" \
+              --title "$PR_TITLE" \
               --body-file /tmp/release-pr-body.md
           fi
