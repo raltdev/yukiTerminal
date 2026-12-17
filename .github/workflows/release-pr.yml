@@ -1,0 +1,76 @@
+name: Release PR (dev -> main)
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: release-pr-dev-to-main
+  cancel-in-progress: false
+
+jobs:
+  sync-release-pr:
+    name: Open or Update Release PR
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Fetch main and dev history (SHA-256 native)
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w 0)"
+          echo "::add-mask::$b64"
+
+          rm -rf .git
+          git init --object-format=sha256 --initial-branch=main
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${b64}" fetch --no-tags origin main dev
+
+      - name: Create or update dev -> main PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          COMMIT_COUNT="$(git rev-list --count origin/main..origin/dev)"
+          if [ "$COMMIT_COUNT" -eq 0 ]; then
+            echo "No new commits in origin/dev compared to origin/main. Skipping PR creation."
+            exit 0
+          fi
+
+          COMMITS="$(git log --pretty=format:'- %s (`%h`)' origin/main..origin/dev)"
+          {
+            echo "## Promote \`dev\` to \`main\`"
+            echo ""
+            echo "This PR is automatically maintained by GitHub Actions whenever new commits land on \`dev\`."
+            echo "**It will never auto-merge** — please test on Windows and approve/merge manually in 1 click when ready to release."
+            echo ""
+            echo "### Changes since \`main\` ($COMMIT_COUNT commit(s))"
+            echo ""
+            echo "$COMMITS"
+            echo ""
+            echo "### After merging"
+            echo "Create and push a version tag on \`main\` (e.g. \`git tag v0.2.0 && git push origin v0.2.0\`) to trigger the automated Windows x64 Release build."
+          } > /tmp/release-pr-body.md
+
+          EXISTING_PR="$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$GITHUB_REPOSITORY_OWNER:dev" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING_PR" ]; then
+            echo "Updating existing Release PR #$EXISTING_PR"
+            gh pr edit "$EXISTING_PR" --repo "$GITHUB_REPOSITORY" --body-file /tmp/release-pr-body.md
+          else
+            echo "Creating new Release PR (dev -> main)"
+            gh pr create \
+              --repo "$GITHUB_REPOSITORY" \
+              --base main \
+              --head dev \
+              --title "chore(release): promote dev to main" \
+              --body-file /tmp/release-pr-body.md
+          fi

@@ -1,0 +1,132 @@
+name: Release (Windows x64)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.2.0 or v0.2.0-beta.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish-release:
+    name: Build, Package & Publish Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Resolve, validate, and checkout release tag (SHA-256 native)
+        id: meta
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG.Trim() } else { $env:REF_NAME.Trim() }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+            throw "Invalid release tag format: '$tag'. Expected SemVer like v0.2.0 or v0.2.0-beta.1."
+          }
+
+          $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GITHUB_TOKEN"))
+          Write-Host "::add-mask::$b64"
+          $extraHeader = "http.https://github.com/.extraheader=AUTHORIZATION: basic $b64"
+
+          if (Test-Path .git) { Remove-Item -Recurse -Force .git }
+          git init --object-format=sha256 --initial-branch=main
+          git remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git -c $extraHeader fetch --no-tags --depth=1 origin "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to fetch tag '$tag' from origin."
+          }
+          git checkout --force FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $isPrerelease = if ($tag -like '*-*') { 'true' } else { 'false' }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved tag=$tag prerelease=$isPrerelease"
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run tests (Release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet test -c Release --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish self-contained single-file executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet publish src/yTerm.App -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o publish-stage --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package clean ZIP and SHA256SUMS.txt
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pkg = 'dist-pkg'
+          $dist = 'dist'
+          Remove-Item -Recurse -Force $pkg, $dist -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $pkg, "$pkg\config", "$pkg\themes", $dist -Force | Out-Null
+
+          Copy-Item 'publish-stage\yTerm.exe' "$pkg\yTerm.exe"
+          Copy-Item 'config\yterm.conf' "$pkg\config\yterm.conf"
+          Copy-Item 'themes\*.conf' "$pkg\themes\"
+
+          Write-Host 'Packaged files:'
+          Get-ChildItem $pkg -Recurse -File | ForEach-Object { Write-Host " - $($_.FullName)" }
+
+          $zipName = "yTerm-$($env:TAG)-win-x64.zip"
+          $zipPath = Join-Path $dist $zipName
+          Compress-Archive -Path "$pkg\*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path (Join-Path $dist 'SHA256SUMS.txt') -Value "$hash  $zipName`n" -NoNewline -Encoding ascii
+          Write-Host "Created $zipPath (SHA256: $hash)"
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zipPath = "dist\yTerm-$($env:TAG)-win-x64.zip"
+          $sumsPath = 'dist\SHA256SUMS.txt'
+          $argsList = @(
+            'release', 'create', $env:TAG, $zipPath, $sumsPath,
+            '--title', "yTerm $($env:TAG) (Windows x64)",
+            '--generate-notes'
+          )
+          if ($env:IS_PRERELEASE -eq 'true') {
+            $argsList += '--prerelease'
+          }
+          & gh @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
