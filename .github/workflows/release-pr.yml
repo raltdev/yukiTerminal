@@ -1,0 +1,72 @@
+name: Release PR (dev -> main)
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: release-pr-dev-to-main
+  cancel-in-progress: false
+
+jobs:
+  sync-release-pr:
+    name: Open or Update Release PR
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure origin/main and origin/dev are fetched
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main dev
+
+      - name: Create or update dev -> main PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          COMMIT_COUNT="$(git rev-list --count origin/main..origin/dev)"
+          if [ "$COMMIT_COUNT" -eq 0 ]; then
+            echo "No new commits in origin/dev compared to origin/main. Skipping PR creation."
+            exit 0
+          fi
+
+          COMMITS="$(git log --pretty=format:'- %s (`%h`)' origin/main..origin/dev)"
+          {
+            echo "## Promote \`dev\` to \`main\`"
+            echo ""
+            echo "This PR is automatically maintained by GitHub Actions whenever new commits land on \`dev\`."
+            echo "**It will never auto-merge** — please test on Windows and approve/merge manually in 1 click when ready to release."
+            echo ""
+            echo "### Changes since \`main\` ($COMMIT_COUNT commit(s))"
+            echo ""
+            echo "$COMMITS"
+            echo ""
+            echo "### After merging"
+            echo "Create and push a version tag on \`main\` (e.g. \`git tag v0.2.0 && git push origin v0.2.0\`) to trigger the automated Windows x64 Release build."
+          } > /tmp/release-pr-body.md
+
+          EXISTING_PR="$(gh pr list --base main --head dev --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING_PR" ]; then
+            echo "Updating existing Release PR #$EXISTING_PR"
+            gh pr edit "$EXISTING_PR" --body-file /tmp/release-pr-body.md
+          else
+            echo "Creating new Release PR (dev -> main)"
+            gh pr create \
+              --base main \
+              --head dev \
+              --title "chore(release): promote dev to main" \
+              --body-file /tmp/release-pr-body.md
+          fi

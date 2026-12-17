@@ -1,0 +1,116 @@
+name: Release (Windows x64)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.2.0 or v0.2.0-beta.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-release:
+    name: Build, Package & Publish Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release tag
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG.Trim() } else { $env:REF_NAME.Trim() }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag format: '$tag'. Expected SemVer like v0.2.0 or v0.2.0-beta.1."
+          }
+
+          git rev-parse --verify --quiet "refs/tags/$tag" | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tag '$tag' does not exist in the repository."
+          }
+
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            git checkout "refs/tags/$tag"
+          }
+
+          $isPrerelease = if ($tag -like '*-*') { 'true' } else { 'false' }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved tag=$tag prerelease=$isPrerelease"
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run tests (Release)
+        shell: pwsh
+        run: dotnet test -c Release --nologo
+
+      - name: Publish self-contained single-file executable
+        shell: pwsh
+        run: |
+          dotnet publish src/yTerm.App -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o publish-stage --nologo
+
+      - name: Package clean ZIP and SHA256SUMS.txt
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = 'dist-pkg'
+          $dist = 'dist'
+          Remove-Item -Recurse -Force $pkg, $dist -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $pkg, "$pkg\config", "$pkg\themes", $dist -Force | Out-Null
+
+          Copy-Item 'publish-stage\yTerm.exe' "$pkg\yTerm.exe"
+          Copy-Item 'config\yterm.conf' "$pkg\config\yterm.conf"
+          Copy-Item 'themes\*.conf' "$pkg\themes\"
+
+          Write-Host 'Packaged files:'
+          Get-ChildItem $pkg -Recurse -File | ForEach-Object { Write-Host " - $($_.FullName)" }
+
+          $zipName = "yTerm-$($env:TAG)-win-x64.zip"
+          $zipPath = Join-Path $dist $zipName
+          Compress-Archive -Path "$pkg\*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Path (Join-Path $dist 'SHA256SUMS.txt') -Encoding Ascii -NoNewline
+          Write-Host "Created $zipPath (SHA256: $hash)"
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipPath = "dist\yTerm-$($env:TAG)-win-x64.zip"
+          $sumsPath = 'dist\SHA256SUMS.txt'
+          $argsList = @(
+            'release', 'create', $env:TAG, $zipPath, $sumsPath,
+            '--title', "yTerm $($env:TAG) (Windows x64)",
+            '--generate-notes'
+          )
+          if ($env:IS_PRERELEASE -eq 'true') {
+            $argsList += '--prerelease'
+          }
+          & gh @argsList
