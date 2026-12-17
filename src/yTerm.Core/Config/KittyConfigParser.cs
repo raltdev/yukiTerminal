@@ -32,8 +32,17 @@ public static class KittyConfigParser
             return;
         }
 
+        string[] lines;
+        try
+        {
+            lines = File.ReadAllLines(fullPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return;
+        }
+
         config.LoadedFiles.Add(fullPath);
-        string[] lines = File.ReadAllLines(fullPath);
         string? dir = Path.GetDirectoryName(fullPath);
         ParseLines(lines, dir, config, visited);
     }
@@ -108,9 +117,9 @@ public static class KittyConfigParser
                 break;
 
             case "window_padding_width":
-                // Kitty allows "8" or "8 12"; use the first numeric value.
-                string firstToken = value.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
-                if (TryParseFloat(firstToken, out float padding))
+                // Kitty allows "8" or "8 12" (space or tab separated); use the first numeric value.
+                string[] padTokens = value.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+                if (padTokens.Length > 0 && TryParseFloat(padTokens[0], out float padding))
                 {
                     config.WindowPaddingWidth = Math.Clamp((int)MathF.Round(padding), 0, 64);
                 }
@@ -211,34 +220,46 @@ public static class KittyConfigParser
         TerminalConfig config,
         HashSet<string> visited)
     {
-        string cleanPath = Unquote(includeArg);
-        if (Path.IsPathRooted(cleanPath))
-        {
-            LoadFileInternal(Path.GetFullPath(cleanPath), config, visited);
-            return;
-        }
-
-        if (string.IsNullOrEmpty(baseDirectory))
+        string cleanPath = Unquote(includeArg).Trim();
+        if (string.IsNullOrEmpty(cleanPath))
         {
             return;
         }
 
-        string direct = Path.GetFullPath(Path.Combine(baseDirectory, cleanPath));
-        if (File.Exists(direct))
+        try
         {
-            LoadFileInternal(direct, config, visited);
-            return;
-        }
-
-        // Also allow config/yterm.conf to reference repo-root themes/foo.conf cleanly.
-        string? parent = Directory.GetParent(baseDirectory)?.FullName;
-        if (!string.IsNullOrEmpty(parent))
-        {
-            string sibling = Path.GetFullPath(Path.Combine(parent, cleanPath));
-            if (File.Exists(sibling))
+            if (Path.IsPathRooted(cleanPath))
             {
-                LoadFileInternal(sibling, config, visited);
+                LoadFileInternal(Path.GetFullPath(cleanPath), config, visited);
+                return;
             }
+
+            if (string.IsNullOrEmpty(baseDirectory))
+            {
+                return;
+            }
+
+            string direct = Path.GetFullPath(Path.Combine(baseDirectory, cleanPath));
+            if (File.Exists(direct))
+            {
+                LoadFileInternal(direct, config, visited);
+                return;
+            }
+
+            // Also allow config/yterm.conf to reference repo-root themes/foo.conf cleanly.
+            string? parent = Directory.GetParent(baseDirectory)?.FullName;
+            if (!string.IsNullOrEmpty(parent))
+            {
+                string sibling = Path.GetFullPath(Path.Combine(parent, cleanPath));
+                if (File.Exists(sibling))
+                {
+                    LoadFileInternal(sibling, config, visited);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            // Safely ignore OS-specific, globbed, or malformed include paths (e.g. from Linux/macOS kitty.conf).
         }
     }
 
@@ -391,7 +412,7 @@ public static class KittyConfigParser
     }
 
     private static bool TryParseFloat(string text, out float value)
-        => float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+        => float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) && float.IsFinite(value);
 
     private static string Unquote(string value)
     {

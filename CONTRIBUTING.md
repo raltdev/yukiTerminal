@@ -36,4 +36,12 @@ dotnet publish src/yTerm.App -c Release -r win-x64 --self-contained true -p:Publ
 1. Fork the repository and create a feature branch (`feat/my-feature` or `fix/my-fix`).
 2. Add or update unit tests in `tests/yTerm.Tests` when modifying core logic.
 3. Ensure `dotnet build` and `dotnet test` pass with zero warnings and zero errors.
-4. Open a Pull Request clearly describing your changes.
+4. Open a Pull Request toward `dev` clearly describing your changes.
+
+## CI/CD & Release Flow
+
+`yTerm` uses a hybrid GitHub Actions workflow under `.github/workflows/`:
+
+1. **CI (`ci.yml`):** Runs automatically on `pull_request` and `push` to `dev` and `main` on `windows-latest` (`dotnet restore`, `dotnet build -c Release`, `dotnet test -c Release`).
+2. **Release PR (`release-pr.yml`):** On every push to `dev`, automatically opens or updates a single `dev` → `main` Pull Request (`chore(release): promote dev to main`) listing all commits since `main`. **It never auto-merges** — promotions to `main` are always reviewed and merged manually.
+3. **Release (`release.yml`):** Triggered when pushing a SemVer tag (`v*.*.*`) or manually via `workflow_dispatch`. Runs tests, publishes a self-contained single-file `yTerm.exe`, packages only `yTerm.exe`, `config/yterm.conf`, and `themes/*.conf` into `yTerm-<tag>-win-x64.zip` + `SHA256SUMS.txt`, and creates the GitHub Release with `--generate-notes` (marked as `--prerelease` automatically if the tag contains `-`, e.g. `v0.2.0-beta.1`).
