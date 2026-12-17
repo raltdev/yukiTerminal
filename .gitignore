@@ -1,0 +1,18 @@
+# .NET build outputs & publish artifacts
+bin/
+obj/
+publish/
+*.dll
+*.exe
+*.pdb
+*.old
+*.bak
+
+# IDE & editor files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
