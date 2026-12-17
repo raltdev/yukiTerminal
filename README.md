@@ -9,9 +9,10 @@
 
 # yTerm
 
-**A fast, GPU-accelerated terminal emulator in C# for Windows — featuring Kitty-style configuration and a built-in native `tmux`-like multiplexer.**
+**Bring your own `kitty.conf` & Kitty themes to Windows — a fast, GPU-accelerated terminal emulator in C# with a built-in native `tmux`-like multiplexer.**
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-89b4fa?style=flat-square&logo=windows&logoColor=11111b&labelColor=1e1e2e)](https://github.com/raltdev/yukiTerminal)
+[![kitty.conf](https://img.shields.io/badge/kitty.conf-compatible-fab387?style=flat-square&labelColor=1e1e2e)](#already-using-kitty-bring-your-own-kittyconf)
 [![.NET](https://img.shields.io/badge/.NET-10.0-cba6f7?style=flat-square&logo=dotnet&logoColor=11111b&labelColor=1e1e2e)](https://dotnet.microsoft.com/)
 [![Renderer](https://img.shields.io/badge/GPU-Direct2D%20%2B%20DirectWrite-89dceb?style=flat-square&labelColor=1e1e2e)](https://github.com/amerkoleci/Vortice.Windows)
 [![Theme](https://img.shields.io/badge/theme-Catppuccin%20Mocha-f5c2e7?style=flat-square&labelColor=1e1e2e)](themes/catppuccin-mocha.conf)
@@ -65,6 +66,35 @@ dotnet publish src/yTerm.App -c Release -r win-x64 --self-contained true `
 ```
 
 The generated `publish\yTerm.exe` includes the embedded `yTerm` icon and keeps `publish\config\yterm.conf` and `publish\themes\*.conf` editable beside the executable for live reloading.
+
+---
+
+## Already using Kitty? Bring your own `kitty.conf`!
+
+> **Coming from Linux or macOS with Kitty?** You don't have to rewrite your setup for Windows. Drop in your existing `kitty.conf` and Kitty theme files directly — any directive `yTerm` doesn't implement yet is **safely ignored without crashing**.
+
+1. **Use your `kitty.conf`:** Copy it to `%USERPROFILE%\.config\yterm\yterm.conf` (or replace `config\yterm.conf`), or pass it directly with:
+   ```powershell
+   .\yTerm.exe --config C:\path\to\kitty.conf
+   ```
+2. **Import any Kitty theme:** Download any `.conf` theme from [**kovidgoyal/kitty-themes**](https://github.com/kovidgoyal/kitty-themes) or [**catppuccin/kitty**](https://github.com/catppuccin/kitty) into `themes/` and add:
+   ```ini
+   include themes/your-theme.conf
+   ```
+   Save the file and `yTerm` **hot-reloads** it immediately (or press `Ctrl+Shift+F5`).
+
+### Supported `kitty.conf` Directives
+
+| Category | Supported Directives |
+| :--- | :--- |
+| **Typography** | `font_family`, `font_size`, `line_height` |
+| **Window & Layout** | `background_opacity`, `window_padding_width` |
+| **Cursor** | `cursor_shape` (`block`, `beam`, `underline`), `cursor_blink_interval` |
+| **Scrollback & Shell** | `scrollback_lines`, `shell` (`auto` / `.` detects `pwsh.exe` → `powershell.exe`) |
+| **Colors & Themes** | `foreground`, `background`, `cursor`, `selection_foreground`, `selection_background`, `color0`..`color15`, `active_border_color`, `inactive_border_color` |
+| **Composition & Keys** | `include` (with cycle guard), `map` (supported `yTerm` actions), plus `tmux_prefix` |
+
+*Note: Unsupported Kitty-specific directives (e.g., `tab_bar_style`, `symbol_map`, `macos_*`, `globinclude`, `color16`..`color255`, or unmapped `launch` actions), missing/invalid `include` paths, and `none` color keywords are cleanly ignored without error.*
 
 ---
 
