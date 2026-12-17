@@ -1,83 +1,79 @@
+<div align="center">
+
+<img src="assets/yterm-banner.png" alt="yTerm — GPU-Accelerated Terminal Emulator" width="100%" />
+
+<br />
+<br />
+
+<img src="assets/yterm-icon.png" alt="yTerm Icon" width="96" height="96" />
+
 # yTerm
 
-**yTerm** is a GPU-accelerated terminal emulator for Windows written in C# (.NET 10), inspired by [Kitty](https://sw.kovidgoyal.net/kitty/) with a `kitty.conf`-compatible configuration system, native Windows ConPTY backend, and Direct2D + DirectWrite hardware-accelerated rendering.
+**A fast, GPU-accelerated terminal emulator in C# for Windows — featuring Kitty-style configuration and a built-in native `tmux`-like multiplexer.**
+
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-89b4fa?style=flat-square&logo=windows&logoColor=11111b&labelColor=1e1e2e)](https://github.com/raltdev/yukiTerminal)
+[![.NET](https://img.shields.io/badge/.NET-10.0-cba6f7?style=flat-square&logo=dotnet&logoColor=11111b&labelColor=1e1e2e)](https://dotnet.microsoft.com/)
+[![Renderer](https://img.shields.io/badge/GPU-Direct2D%20%2B%20DirectWrite-89dceb?style=flat-square&labelColor=1e1e2e)](https://github.com/amerkoleci/Vortice.Windows)
+[![Theme](https://img.shields.io/badge/theme-Catppuccin%20Mocha-f5c2e7?style=flat-square&labelColor=1e1e2e)](themes/catppuccin-mocha.conf)
+[![License: MIT](https://img.shields.io/badge/license-MIT-a6e3a1?style=flat-square&labelColor=1e1e2e)](LICENSE)
+
+[Features](#features) · [Quick Start](#quick-start) · [Configuration](#configuration-kittyconf-style) · [Keybindings](#keybindings) · [Architecture](#architecture)
+
+</div>
+
+---
 
 ## Features
 
-- **GPU-Accelerated Rendering (Direct2D + DirectWrite):** Hardware-accelerated cell grid and ClearType text rendering via `Vortice.Direct2D1` + `Vortice.DirectWrite` + `Vortice.DXGI`, with Per-Monitor V2 High-DPI scaling and brush caching.
-- **Full VT100 / ANSI / xterm Emulation:**
-  - 16-color, 256-color (`38;5;n` / `48;5;n`), and 24-bit TrueColor (`38;2;r;g;b` / `48;2;r;g;b`)
-  - SGR attributes: bold, dim, italic, underline, strikethrough, inverse, hidden
-  - Cursor movement, erase in line/display, insert/delete lines & characters, scroll regions (`DECSTBM`)
-  - Alternate screen buffer (`?1049h` / `?1049l`), bracketed paste (`?2004h` / `?2004l`), application cursor keys (`?1h` / `?1l`), OSC 0/2 window titles
-  - Fixed-capacity scrollback ring buffer + mouse wheel scrolling + click-and-drag text selection
-- **Native Windows ConPTY Backend:** Direct P/Invoke integration with `kernel32.dll` (`CreatePseudoConsole`, `ResizePseudoConsole`, `ClosePseudoConsole`, `CreateProcessW` with `EXTENDED_STARTUPINFO_PRESENT`) supporting `pwsh.exe`, `powershell.exe`, `cmd.exe`, and `wsl.exe`.
-- **Kitty-Style Configuration (`yterm.conf`):**
-  - Compatible with `kitty.conf` directives, hex colors, `include` themes, and `map` keybindings
-  - Ships with **Catppuccin Mocha** (default), **Tokyo Night**, and **Dracula** themes in `themes/`
-  - **Live reload** on save or via `Ctrl+Shift+F5`
-- **Native `tmux`-Style Multiplexer (100% Pure C#, Zero External Dependencies):**
-  - **BSP Split Panes:** Nestable vertical (left/right) and horizontal (top/bottom) splits inside every window/tab; each leaf pane has its own independent `ConPtySession`, `TerminalBuffer`, `VtParser`, and scrollback with automatic `ResizePseudoConsole`
-  - **Per-Pane GPU Clipping & Borders:** Direct2D `PushAxisAlignedClip` / `PopAxisAlignedClip` isolation with configurable `active_border_color` and `inactive_border_color`
-  - **Pane Zoom:** Maximize/restore the active pane (`[Z]` indicator in status bar)
-  - **Named Sessions:** Multiple independent in-memory sessions (`[main]`, `session-1`, …) with numbered windows (`0:pwsh 1:bash`), status bar pills (`PREFIX`, `[Z]`, `pane 1/2`, `sess 1/2`), and inline rename
-  - **Configurable Prefix Key:** Defaults to `Ctrl+B` (`tmux_prefix` in `yterm.conf`), plus direct `map` actions for all pane/session commands
+| | Feature | Details |
+| :-: | :--- | :--- |
+| **GPU** | **Hardware-Accelerated Rendering** | Powered by **Direct2D + DirectWrite** (`Vortice.Direct2D1`), ClearType text rendering, brush caching, and High-DPI Per-Monitor V2 support. |
+| **MUX** | **Built-in Native Multiplexer** | Zero-dependency `tmux`-style workflow inside `yTerm`: nested BSP split panes, pane zoom (`[Z]`), named sessions, numbered windows, and configurable `Ctrl+B` prefix. |
+| **PTY** | **Native Windows ConPTY** | Direct `kernel32.dll` `CreatePseudoConsole` P/Invoke for `pwsh`, `powershell`, `cmd`, and `wsl` with async I/O and live resizing. |
+| **VT** | **Full Terminal Emulation** | VT100/ANSI/xterm parser supporting 16/256 colors, 24-bit TrueColor, SGR attributes, scroll regions (`DECSTBM`), alternate screen (`?1049h`), OSC titles, and bracketed paste. |
+| **CFG** | **Kitty-Style Customization** | Drop-in readable `yterm.conf` (`font_family`, `background_opacity`, `cursor_shape`, `color0`..`color15`, `include`, `map`) with **live hot-reload** on save or `Ctrl+Shift+F5`. |
+| **UI** | **Themes & Windows 11 Polish** | Dark Win11 titlebar (`DwmSetWindowAttribute`), per-pane Direct2D clipping, active/inactive pane borders, and bundled **Catppuccin Mocha**, **Tokyo Night**, and **Dracula** themes. |
 
-## Architecture
-
-```text
-yTerm/
-├── yTerm.sln
-├── config/
-│   └── yterm.conf                 # Default Kitty-style configuration
-├── themes/
-│   ├── catppuccin-mocha.conf      # Default theme
-│   ├── tokyo-night.conf
-│   └── dracula.conf
-├── src/
-│   ├── yTerm.Core/                # VT100/ANSI parser, Cell/Grid/Scrollback buffer, KittyConfigParser, ConfigWatcher
-│   ├── yTerm.Pty/                 # Native Windows ConPTY P/Invoke backend
-│   └── yTerm.App/                 # Direct2D + DirectWrite GPU renderer, Win32/WinForms host, Tabs, Input encoder
-└── tests/
-    └── yTerm.Tests/               # xUnit tests for VT parser, Kitty config parser, and ConPTY integration
-```
+---
 
 ## Quick Start
 
 ### Prerequisites
-- Windows 10 (1809+) or Windows 11 (ConPTY support)
-- .NET 10 SDK (`dotnet --version`)
+- Windows 10/11 (x64)
+- [.NET 10 SDK](https://dotnet.microsoft.com/download)
 
-### Build & Run
+### Run from Source
 
 ```powershell
-# Build the entire solution
-dotnet build
-
-# Run unit & ConPTY integration tests
-dotnet test
-
-# Launch yTerm
+git clone https://github.com/raltdev/yukiTerminal.git
+cd yukiTerminal
 dotnet run --project src/yTerm.App
-
-# Publish self-contained single-file Windows x64 executable (publish/yTerm.exe)
-dotnet publish src/yTerm.App -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
 ```
 
-You can also pass a custom configuration file:
+### Build & Run Tests
 
 ```powershell
-dotnet run --project src/yTerm.App -- --config C:\path\to\yterm.conf
+dotnet build
+dotnet test
 ```
 
-By default, `yTerm` loads `~/.config/yterm/yterm.conf` if present, otherwise `config/yterm.conf`.
+### Publish Standalone Executable (`yTerm.exe`)
 
-## Configuration (`yterm.conf`)
+```powershell
+dotnet publish src/yTerm.App -c Release -r win-x64 --self-contained true `
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+```
 
-`yTerm` uses `kitty.conf` syntax. Example:
+The generated `publish\yTerm.exe` includes the embedded `yTerm` icon and keeps `publish\config\yterm.conf` and `publish\themes\*.conf` editable beside the executable for live reloading.
 
-```conf
-# Load an external theme (Catppuccin Mocha, Tokyo Night, Dracula, or custom)
+---
+
+## Configuration (`kitty.conf`-style)
+
+Edit [`config/yterm.conf`](config/yterm.conf) and save — `yTerm` reloads it automatically (or press `Ctrl+Shift+F5`).
+
+```ini
+# Theme (bundled: catppuccin-mocha, tokyo-night, dracula)
 include themes/catppuccin-mocha.conf
 
 # Typography
@@ -85,68 +81,76 @@ font_family Cascadia Mono
 font_size 11.5
 line_height 1.15
 
-# Window
+# Appearance
 background_opacity 0.96
 window_padding_width 8
-
-# Cursor: block | beam | underline
 cursor_shape beam
 cursor_blink_interval 0.55
 
-# Scrollback & Shell (auto-detects pwsh.exe -> powershell.exe)
-scrollback_lines 10000
-# shell pwsh.exe
+# Native multiplexer
+tmux_prefix ctrl+b
+active_border_color #89b4fa
+inactive_border_color #45475a
 
-# Custom keybindings
-map ctrl+shift+c copy_to_clipboard
-map ctrl+shift+v paste_from_clipboard
-map ctrl+shift+f5 reload_config
+# Direct pane navigation (no conflict with Alt+HJKL window managers)
+map ctrl+shift+h focus_pane_left
+map ctrl+shift+j focus_pane_down
+map ctrl+shift+k focus_pane_up
+map ctrl+shift+l focus_pane_right
 ```
 
-To switch themes, change the `include` line to `themes/tokyo-night.conf` or `themes/dracula.conf` and save—`yTerm` reloads automatically.
+---
 
-## Default Keybindings
+## Keybindings
+
+### General & Tabs
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Ctrl+Shift+C` | Copy selection to clipboard |
-| `Ctrl+Shift+V` / Right-click | Paste from clipboard (with bracketed paste support) |
-| `Ctrl+Shift+=` / `Ctrl+Shift++` | Increase font size |
-| `Ctrl+Shift+-` | Decrease font size |
-| `Ctrl+Shift+0` | Reset font size |
-| `Ctrl+Shift+F5` | Reload `yterm.conf` |
-| `Ctrl+Shift+T` | Open new tab |
-| `Ctrl+Shift+W` | Close active tab |
-| `Ctrl+Shift+Right` / `Ctrl+Tab` | Next tab |
-| `Ctrl+Shift+Left` / `Ctrl+Shift+Tab` | Previous tab / window |
+| `Ctrl+Shift+C` / `V` | Copy / Paste (with bracketed paste) |
+| `Ctrl+Shift+T` / `W` | New tab / Close tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous tab |
+| `Ctrl+Shift+=` / `-` / `0` | Increase / Decrease / Reset font size |
+| `Ctrl+Shift+F5` | Reload `yterm.conf` live |
+| `Alt+F4` | Close `yTerm` window |
 
-### Native Multiplexer (`tmux`-style Prefix: `Ctrl+B`)
+### Native Multiplexer (`tmux`-style, default prefix `Ctrl+B`)
 
-Press `Ctrl+B` (configurable via `tmux_prefix` in `yterm.conf`) — a `PREFIX` pill appears in the status bar — then press:
+| Shortcut | Action |
+| :--- | :--- |
+| `Prefix` → `%` or `\|` | Split pane vertically (left / right) |
+| `Prefix` → `"` or `-` | Split pane horizontally (top / bottom; supports `Shift+2` on ES/LATAM) |
+| `Prefix` → `h` / `j` / `k` / `l` or Arrows | Focus pane *(also works if `Ctrl` stays held briefly)* |
+| `Ctrl+Shift+H` / `J` / `K` / `L` | Direct pane focus *(no prefix needed)* |
+| `Prefix` → `Ctrl+Arrows` | Resize active pane split ratio |
+| `Prefix` → `z` | Toggle pane zoom (`[Z]`) |
+| `Prefix` → `x` | Close active pane |
+| `Prefix` → `c` | New window (tab) |
+| `Prefix` → `n` / `p` / `0..9` | Switch window |
+| `Prefix` → `s` / `S` | New session / Next session |
+| `Prefix` → `,` / `$` | Rename window / Rename session |
+| `Prefix` → `Prefix` | Send literal `Ctrl+B` to shell |
 
-| Key after Prefix | Action | `map` Action Name |
-| :--- | :--- | :--- |
-| `%` or `\|` | Split pane vertically (left / right) | `split_vertical` |
-| `"` or `-` | Split pane horizontally (top / bottom) | `split_horizontal` |
-| `h` / `j` / `k` / `l` or Arrows | Move focus to adjacent pane | `focus_pane_left` / `down` / `up` / `right` |
-| `Ctrl+Arrows` | Resize active pane | `resize_pane_left` / `down` / `up` / `right` |
-| `z` | Toggle pane zoom (`[Z]`) | `zoom_pane` |
-| `x` | Close active pane | `close_pane` |
-| `c` | New window (tab) | `new_tab` / `new_window` |
-| `n` / `p` / `0..9` | Next / previous / select window by index | `next_tab` / `prev_tab` |
-| `s` | Create new named session | `new_session` |
-| `S` | Switch to next session | `next_session` (`prev_session`) |
-| `,` | Rename current window | `rename_window` |
-| `$` | Rename current session | `rename_session` |
-| `Ctrl+B` (Prefix twice) | Send literal `Ctrl+B` to active PTY | — |
+---
 
+## Architecture
 
-## Direct Pane Navigation
+```text
+yukiTerminal/
+├── assets/                  # App icon (.png, multi-res .ico) & README banner
+├── config/yterm.conf        # Default Kitty-compatible configuration
+├── themes/                  # catppuccin-mocha, tokyo-night, dracula
+├── src/
+│   ├── yTerm.Core/          # Pure VT100/ANSI parser, buffer, scrollback, config, PaneTree & SessionManager
+│   ├── yTerm.Pty/           # Native Windows ConPTY (CreatePseudoConsole) P/Invoke wrapper
+│   └── yTerm.App/           # Win11 host window, Direct2D/DirectWrite GPU renderer & multiplexer UI
+└── tests/yTerm.Tests/       # xUnit tests (VT parser, Kitty config, multiplexer, ConPTY integration)
+```
 
-In addition to `Ctrl+B` prefix commands (which also accept holding `Ctrl` briefly on `h/j/k/l` and `Shift+2` for `"` on ES/LATAM keyboards), `yterm.conf` enables direct pane focus shortcuts that do not conflict with `Alt+H/J/K/L` window managers:
+---
 
-- `Ctrl+Shift+H` / `J` / `K` / `L` — Focus pane left / down / up / right
+## Contributing & License
 
-## License
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 
-This project is licensed under the [MIT License](LICENSE).
+Licensed under the **[MIT License](LICENSE)** — © 2026 Rodrigo (`raltdev`).

@@ -5,6 +5,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <RootNamespace>YTerm.App</RootNamespace>
     <AssemblyName>yTerm</AssemblyName>
+    <ApplicationIcon>..\..\assets\yterm.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
   </PropertyGroup>
 
