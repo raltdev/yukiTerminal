@@ -53,6 +53,19 @@ public sealed class MainWindow : Form
         StartPosition = FormStartPosition.CenterScreen;
         KeyPreview = false;
 
+        try
+        {
+            string? exePath = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+            {
+                Icon = Icon.ExtractAssociatedIcon(exePath);
+            }
+        }
+        catch
+        {
+            // Keep default WinForms icon if extraction fails.
+        }
+
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.Opaque, true);
         Opacity = _config.BackgroundOpacity;
 
