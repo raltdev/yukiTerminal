@@ -108,4 +108,45 @@ public sealed class KittyConfigParserTests
         Assert.True(cfg.TryMatchAction(KeyModifiers.Ctrl | KeyModifiers.Shift, "f5", out var reload));
         Assert.Equal(TerminalAction.ReloadConfig, reload);
     }
+
+    [Fact]
+    public void Parse_RealWorldKittyConfWithUnsupportedDirectives_IgnoresSafely()
+    {
+        const string realKittyConf = """
+            # Typical Linux/macOS kitty.conf with many unsupported directives
+            font_family      FiraCode Nerd Font
+            bold_font        auto
+            italic_font      auto
+            font_size        12.0
+            enable_audio_bell no
+            url_style        curly
+            tab_bar_style    powerline
+            confirm_os_window_close 0
+            macos_option_as_alt yes
+            symbol_map U+E0A0-U+E0A3 PowerlineSymbols
+            globinclude conf.d/**/*.conf
+            include themes/does-not-exist.conf
+            include ""
+            include C:\invalid:path*?.conf
+            window_padding_width	10	14
+            background_opacity NaN
+            selection_foreground none
+            color16 #ff0000
+            color255 #eeeeee
+            background #1a1b26
+            foreground #c0caf5
+            map kitty_mod+enter launch --cwd=current
+            map ctrl+shift+f11 toggle_fullscreen
+            clear_all_shortcuts yes
+            """;
+
+        var cfg = KittyConfigParser.Parse(realKittyConf, Path.GetTempPath());
+
+        Assert.Equal("FiraCode Nerd Font", cfg.FontFamily);
+        Assert.Equal(12.0f, cfg.FontSize);
+        Assert.Equal(10, cfg.WindowPaddingWidth);
+        Assert.Equal(0.96f, cfg.BackgroundOpacity); // NaN ignored, default retained
+        Assert.Equal(RgbColor.ParseHex("#1a1b26"), cfg.Background);
+        Assert.Equal(RgbColor.ParseHex("#c0caf5"), cfg.Foreground);
+    }
 }
