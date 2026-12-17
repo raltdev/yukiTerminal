@@ -20,15 +20,11 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Resolve and validate release tag
+      - name: Resolve, validate, and checkout release tag (SHA-256 native)
         id: meta
         shell: pwsh
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
@@ -39,14 +35,19 @@ jobs:
             throw "Invalid release tag format: '$tag'. Expected SemVer like v0.2.0 or v0.2.0-beta.1."
           }
 
-          git rev-parse --verify --quiet "refs/tags/$tag" | Out-Null
-          if ($LASTEXITCODE -ne 0) {
-            throw "Tag '$tag' does not exist in the repository."
-          }
+          $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GITHUB_TOKEN"))
+          Write-Host "::add-mask::$b64"
+          $extraHeader = "http.https://github.com/.extraheader=AUTHORIZATION: basic $b64"
 
-          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
-            git checkout "refs/tags/$tag"
+          if (Test-Path .git) { Remove-Item -Recurse -Force .git }
+          git init --object-format=sha256 --initial-branch=main
+          git remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git -c $extraHeader fetch --no-tags --depth=1 origin "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to fetch tag '$tag' from origin."
           }
+          git checkout --force FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $isPrerelease = if ($tag -like '*-*') { 'true' } else { 'false' }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -114,3 +115,4 @@ jobs:
             $argsList += '--prerelease'
           }
           & gh @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

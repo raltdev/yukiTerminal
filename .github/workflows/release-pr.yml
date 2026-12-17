@@ -19,16 +19,19 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository (full history)
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Ensure origin/main and origin/dev are fetched
+      - name: Fetch main and dev history (SHA-256 native)
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git fetch origin main dev
+          b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w 0)"
+          echo "::add-mask::$b64"
+
+          rm -rf .git
+          git init --object-format=sha256 --initial-branch=main
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${b64}" fetch --no-tags origin main dev
 
       - name: Create or update dev -> main PR
         shell: bash

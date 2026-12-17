@@ -19,8 +19,36 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 native)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GITHUB_TOKEN"))
+          Write-Host "::add-mask::$b64"
+          $extraHeader = "http.https://github.com/.extraheader=AUTHORIZATION: basic $b64"
+
+          if (Test-Path .git) { Remove-Item -Recurse -Force .git }
+          git init --object-format=sha256 --initial-branch=main
+          git remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+
+          if ($env:EVENT_NAME -eq 'pull_request') {
+            git -c $extraHeader fetch --no-tags --depth=1 origin "refs/pull/$env:PR_NUMBER/merge"
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "Merge ref unavailable; falling back to PR head ref."
+              git -c $extraHeader fetch --no-tags --depth=1 origin "refs/pull/$env:PR_NUMBER/head"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } else {
+            git -c $extraHeader fetch --no-tags --depth=1 origin "$env:GITHUB_REF"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          git checkout --force FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Setup .NET 10 SDK
         uses: actions/setup-dotnet@v4
