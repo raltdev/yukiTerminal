@@ -38,7 +38,20 @@ public sealed class MainWindow : Form
     private bool _suppressNextKeyPress;
     private string? _toastMessage;
     private DateTime _toastExpiresAt;
-    private volatile bool _dirty = true;
+
+    // Render scheduling: frames are produced only when something changed.
+    //  - _sceneDirty: terminal content / layout / status bar changed -> re-rasterize cached scene.
+    //  - _overlayDirty: only the blinking cursor or toast changed -> blit cached scene + overlays.
+    // The 16 ms render timer runs only while there is pending work and stops itself when idle.
+    private const int ActiveFrameIntervalMs = 16;
+    private const int OccludedFrameIntervalMs = 100;
+    private const int IdleTicksBeforeStop = 4;
+    private volatile bool _sceneDirty = true;
+    private bool _overlayDirty;
+    private int _renderScheduled;
+    private int _idleRenderTicks;
+    private bool _windowActive = true;
+    private DateTime _lastUserActivityUtc = DateTime.UtcNow;
 
     public MainWindow(TerminalConfig initialConfig, string configPath)
     {
@@ -69,31 +82,11 @@ public sealed class MainWindow : Form
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.Opaque, true);
         Opacity = _config.BackgroundOpacity;
 
-        _renderTimer = new System.Windows.Forms.Timer { Interval = 16 };
-        _renderTimer.Tick += (_, _) =>
-        {
-            if (_toastMessage is not null && DateTime.UtcNow >= _toastExpiresAt)
-            {
-                _toastMessage = null;
-                _dirty = true;
-            }
-
-            if (_dirty)
-            {
-                _dirty = false;
-                RenderFrame();
-            }
-        };
+        _renderTimer = new System.Windows.Forms.Timer { Interval = ActiveFrameIntervalMs };
+        _renderTimer.Tick += (_, _) => OnRenderTick();
 
         _blinkTimer = new System.Windows.Forms.Timer { Interval = ComputeBlinkIntervalMs(_config.CursorBlinkInterval) };
-        _blinkTimer.Tick += (_, _) =>
-        {
-            if (_config.CursorBlinkInterval > 0f)
-            {
-                _cursorBlinkOn = !_cursorBlinkOn;
-                _dirty = true;
-            }
-        };
+        _blinkTimer.Tick += (_, _) => OnBlinkTick();
 
         _configWatcher.ConfigChanged += () =>
         {
@@ -122,11 +115,22 @@ public sealed class MainWindow : Form
         UpdateWatchedConfigFiles();
         CreateNewSession("main", showToast: false);
 
-        _renderTimer.Start();
-        if (_config.CursorBlinkInterval > 0f)
-        {
-            _blinkTimer.Start();
-        }
+        MarkDirty();
+        UpdateBlinkTimer();
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        _windowActive = true;
+        NoteUserActivity();
+    }
+
+    protected override void OnDeactivate(EventArgs e)
+    {
+        base.OnDeactivate(e);
+        _windowActive = false;
+        UpdateBlinkTimer();
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -134,20 +138,29 @@ public sealed class MainWindow : Form
         base.OnDpiChanged(e);
         _renderer?.UpdateDpi(DeviceDpi / 96f);
         RelayoutActiveWindow();
-        _dirty = true;
+        MarkDirty();
     }
 
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
-        if (_renderer is null || WindowState == FormWindowState.Minimized)
+        if (_renderer is null)
         {
             return;
         }
 
+        if (WindowState == FormWindowState.Minimized)
+        {
+            // Nothing is visible: stop blinking; the render timer stops itself on its next tick.
+            UpdateBlinkTimer();
+            return;
+        }
+
+        UpdateBlinkTimer();
+
         _renderer.Resize(ClientSize.Width, ClientSize.Height);
         RelayoutActiveWindow();
-        _dirty = true;
+        MarkDirty();
     }
 
     protected override void OnPaintBackground(PaintEventArgs e)
@@ -157,7 +170,18 @@ public sealed class MainWindow : Form
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        RenderFrame();
+        // WM_PAINT (expose/restore): re-present the cached scene; only re-rasterize if it is stale.
+        bool scene = _sceneDirty;
+        _sceneDirty = false;
+        if (!RenderFrame(scene))
+        {
+            if (scene)
+            {
+                _sceneDirty = true;
+            }
+            _overlayDirty = true;
+            ScheduleRender();
+        }
     }
 
     protected override bool IsInputKey(Keys keyData) => true;
@@ -166,6 +190,7 @@ public sealed class MainWindow : Form
     {
         base.OnKeyDown(e);
         _suppressNextKeyPress = false;
+        NoteUserActivity();
 
         if (IsBareModifierKey(e.KeyCode))
         {
@@ -189,7 +214,7 @@ public sealed class MainWindow : Form
         if (_config.IsTmuxPrefix(mods, keyName))
         {
             _prefixActive = true;
-            _dirty = true;
+            MarkDirty();
             e.Handled = true;
             e.SuppressKeyPress = true;
             _suppressNextKeyPress = true;
@@ -227,7 +252,7 @@ public sealed class MainWindow : Form
     private void HandlePrefixCommand(Keys keyCode, KeyModifiers mods, string keyName)
     {
         _prefixActive = false;
-        _dirty = true;
+        MarkDirty();
 
         // Pressing Prefix twice sends the literal prefix key to the active PTY (e.g. Ctrl+B -> \x02).
         if (_config.IsTmuxPrefix(mods, keyName))
@@ -359,6 +384,7 @@ public sealed class MainWindow : Form
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        NoteUserActivity();
         if (_renderer is null)
         {
             return;
@@ -367,7 +393,7 @@ public sealed class MainWindow : Form
         if (_prefixActive)
         {
             _prefixActive = false;
-            _dirty = true;
+            MarkDirty();
         }
 
         if (e.Button == MouseButtons.Left)
@@ -413,7 +439,7 @@ public sealed class MainWindow : Form
                 RefreshLayoutCache();
                 UpdateWindowTitle();
                 _cursorBlinkOn = true;
-                _dirty = true;
+                MarkDirty();
             }
 
             var pane = layout.Pane;
@@ -428,7 +454,7 @@ public sealed class MainWindow : Form
                     _selectingPaneBounds = layout.Bounds;
                     buf.Selection = null;
                     _isSelecting = true;
-                    _dirty = true;
+                    MarkDirty();
                 }
             }
         }
@@ -440,7 +466,7 @@ public sealed class MainWindow : Form
                 ActiveWindow.Panes.FocusPane(layout.Id);
                 RefreshLayoutCache();
                 UpdateWindowTitle();
-                _dirty = true;
+                MarkDirty();
             }
             ExecuteAction(TerminalAction.PasteFromClipboard);
         }
@@ -467,7 +493,7 @@ public sealed class MainWindow : Form
             {
                 int absRow = buf.ViewportRowToAbsoluteRow(row);
                 buf.Selection = new YTerm.Core.Buffer.SelectionRange(_selectionAnchor, new BufferPoint(absRow, col));
-                _dirty = true;
+                MarkDirty();
             }
         }
     }
@@ -495,7 +521,7 @@ public sealed class MainWindow : Form
         {
             target.Session.Buffer.ScrollViewport(lines);
         }
-        _dirty = true;
+        MarkDirty();
     }
 
     private void ExecuteAction(TerminalAction action)
@@ -628,7 +654,7 @@ public sealed class MainWindow : Form
             return null;
         }
 
-        pane.ContentUpdated += _ => _dirty = true;
+        pane.ContentUpdated += _ => MarkDirty(); // PTY thread: cheap, coalesced into one frame per tick.
         pane.TitleChanged += (sender, title) =>
         {
             if (IsHandleCreated && !IsDisposed)
@@ -644,7 +670,7 @@ public sealed class MainWindow : Form
                             UpdateWindowTitle();
                         }
                     }
-                    _dirty = true;
+                    MarkDirty();
                 });
             }
         };
@@ -723,7 +749,7 @@ public sealed class MainWindow : Form
         RelayoutActiveWindow();
         UpdateWindowTitle();
         _cursorBlinkOn = true;
-        _dirty = true;
+        MarkDirty();
     }
 
     private void CloseActivePane()
@@ -778,7 +804,7 @@ public sealed class MainWindow : Form
         }
         else
         {
-            _dirty = true;
+            MarkDirty();
         }
     }
 
@@ -837,7 +863,7 @@ public sealed class MainWindow : Form
             RefreshLayoutCache();
             UpdateWindowTitle();
             _cursorBlinkOn = true;
-            _dirty = true;
+            MarkDirty();
         }
     }
 
@@ -852,7 +878,7 @@ public sealed class MainWindow : Form
         if (win.Panes.ResizeActive(direction, 0.05f))
         {
             RelayoutActiveWindow();
-            _dirty = true;
+            MarkDirty();
         }
     }
 
@@ -869,7 +895,7 @@ public sealed class MainWindow : Form
         {
             win.Rename(result);
             UpdateWindowTitle();
-            _dirty = true;
+            MarkDirty();
         }
     }
 
@@ -962,7 +988,7 @@ public sealed class MainWindow : Form
         RelayoutActiveWindow();
         UpdateWindowTitle();
         _cursorBlinkOn = true;
-        _dirty = true;
+        MarkDirty();
     }
 
     private void RelayoutActiveWindow()
@@ -1098,15 +1124,7 @@ public sealed class MainWindow : Form
             Opacity = _config.BackgroundOpacity;
 
             _blinkTimer.Interval = ComputeBlinkIntervalMs(_config.CursorBlinkInterval);
-            if (_config.CursorBlinkInterval <= 0f)
-            {
-                _blinkTimer.Stop();
-                _cursorBlinkOn = true;
-            }
-            else if (!_blinkTimer.Enabled)
-            {
-                _blinkTimer.Start();
-            }
+            NoteUserActivity();
 
             foreach (var pane in _mux.GetAllPanes())
             {
@@ -1145,26 +1163,212 @@ public sealed class MainWindow : Form
             pane.Session.Buffer.ResetViewport();
             pane.Session.Buffer.Selection = null;
         }
-        _cursorBlinkOn = true;
-        _dirty = true;
+        NoteUserActivity();
+        MarkDirty();
     }
 
     private void ShowToast(string message)
     {
         _toastMessage = message;
         _toastExpiresAt = DateTime.UtcNow.AddSeconds(1.8);
-        _dirty = true;
+        // Toasts usually accompany scene changes (font size, config reload, zoom...): full redraw.
+        // Only the toast *expiry* is handled as a cheap overlay-only frame.
+        MarkDirty();
     }
 
-    private void RenderFrame()
+    /// <summary>Marks the cached scene stale and schedules a frame. Safe to call from any thread.</summary>
+    private void MarkDirty()
     {
-        var session = ActiveSession;
-        if (_renderer is null || session is null)
+        _sceneDirty = true;
+        ScheduleRender();
+    }
+
+    /// <summary>Only overlays (cursor blink / toast) changed. UI thread only.</summary>
+    private void MarkOverlayDirty()
+    {
+        _overlayDirty = true;
+        ScheduleRender();
+    }
+
+    /// <summary>
+    /// Ensures the render timer is running. Coalesces concurrent requests (e.g. a burst of PTY output
+    /// chunks) into a single BeginInvoke; frames are then capped at one per timer tick.
+    /// </summary>
+    private void ScheduleRender()
+    {
+        if (Interlocked.Exchange(ref _renderScheduled, 1) == 1)
         {
             return;
         }
 
-        _renderer.Render(
+        if (!IsHandleCreated || IsDisposed)
+        {
+            Volatile.Write(ref _renderScheduled, 0);
+            return;
+        }
+
+        if (InvokeRequired)
+        {
+            try
+            {
+                BeginInvoke(StartRenderTimer);
+            }
+            catch (InvalidOperationException)
+            {
+                // Window handle is being destroyed.
+                Volatile.Write(ref _renderScheduled, 0);
+            }
+        }
+        else
+        {
+            StartRenderTimer();
+        }
+    }
+
+    private void StartRenderTimer()
+    {
+        if (IsDisposed)
+        {
+            return;
+        }
+
+        _idleRenderTicks = 0;
+        if (!_renderTimer.Enabled)
+        {
+            _renderTimer.Interval = ActiveFrameIntervalMs;
+            _renderTimer.Start();
+        }
+    }
+
+    private void StopRenderTimer()
+    {
+        _renderTimer.Stop();
+        Volatile.Write(ref _renderScheduled, 0);
+
+        // Close the race with a PTY thread that marked dirty while we were deciding to stop.
+        if ((_sceneDirty || _overlayDirty) && WindowState != FormWindowState.Minimized)
+        {
+            ScheduleRender();
+        }
+    }
+
+    private void OnRenderTick()
+    {
+        if (_toastMessage is not null && DateTime.UtcNow >= _toastExpiresAt)
+        {
+            _toastMessage = null;
+            _overlayDirty = true;
+        }
+
+        if (WindowState == FormWindowState.Minimized)
+        {
+            // Keep dirty flags; OnResize (restore) / WM_PAINT will schedule a fresh frame.
+            StopRenderTimer();
+            return;
+        }
+
+        bool scene = _sceneDirty;
+        if (scene || _overlayDirty)
+        {
+            _sceneDirty = false;
+            _overlayDirty = false;
+            _idleRenderTicks = 0;
+
+            if (RenderFrame(scene))
+            {
+                _renderTimer.Interval = ActiveFrameIntervalMs;
+            }
+            else
+            {
+                // Occluded / device lost: keep the frame pending and poll slowly instead of spinning.
+                if (scene)
+                {
+                    _sceneDirty = true;
+                }
+                _overlayDirty = true;
+                _renderTimer.Interval = OccludedFrameIntervalMs;
+            }
+            return;
+        }
+
+        if (_toastMessage is not null)
+        {
+            return; // keep ticking (CPU only, no GPU work) until the toast expires
+        }
+
+        if (++_idleRenderTicks >= IdleTicksBeforeStop)
+        {
+            StopRenderTimer();
+        }
+    }
+
+    private bool ShouldBlink()
+        => _config.CursorBlinkInterval > 0f
+           && _windowActive
+           && WindowState != FormWindowState.Minimized
+           && (_config.CursorStopBlinkingAfter <= 0f
+               || (DateTime.UtcNow - _lastUserActivityUtc).TotalSeconds < _config.CursorStopBlinkingAfter);
+
+    /// <summary>Starts/stops the blink timer; when blinking stops the cursor is left solid.</summary>
+    private void UpdateBlinkTimer()
+    {
+        if (ShouldBlink())
+        {
+            if (!_blinkTimer.Enabled)
+            {
+                _blinkTimer.Start();
+            }
+            return;
+        }
+
+        _blinkTimer.Stop();
+        if (!_cursorBlinkOn)
+        {
+            _cursorBlinkOn = true;
+            MarkOverlayDirty();
+        }
+    }
+
+    /// <summary>Keyboard/mouse/focus activity: show the cursor solid and restart the blink phase.</summary>
+    private void NoteUserActivity()
+    {
+        _lastUserActivityUtc = DateTime.UtcNow;
+        if (!_cursorBlinkOn)
+        {
+            _cursorBlinkOn = true;
+            MarkOverlayDirty();
+        }
+
+        _blinkTimer.Stop();
+        UpdateBlinkTimer();
+    }
+
+    private void OnBlinkTick()
+    {
+        if (!ShouldBlink())
+        {
+            UpdateBlinkTimer();
+            return;
+        }
+
+        _cursorBlinkOn = !_cursorBlinkOn;
+
+        // Hidden cursor (e.g. TUI apps) or scrolled-back viewport: the frame would be identical.
+        if (GpuTerminalRenderer.IsActiveCursorDrawable(_currentLayouts))
+        {
+            MarkOverlayDirty();
+        }
+    }
+
+    private bool RenderFrame(bool sceneDirty)
+    {
+        var session = ActiveSession;
+        if (_renderer is null || session is null)
+        {
+            return true;
+        }
+
+        return _renderer.Render(
             session,
             _mux.ActiveSessionIndex,
             _mux.Sessions.Count,
@@ -1172,7 +1376,8 @@ public sealed class MainWindow : Form
             _config,
             _cursorBlinkOn,
             _prefixActive,
-            _toastMessage);
+            _toastMessage,
+            sceneDirty);
     }
 
     private static bool IsBareModifierKey(Keys key) => key is
