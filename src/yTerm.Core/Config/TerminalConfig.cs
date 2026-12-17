@@ -68,6 +68,12 @@ public sealed class TerminalConfig
     public CursorShape CursorShape { get; set; } = CursorShape.Beam;
     public float CursorBlinkInterval { get; set; } = 0.55f;
 
+    /// <summary>
+    /// Seconds of keyboard/mouse inactivity after which the cursor stops blinking and stays solid
+    /// (kitty's <c>cursor_stop_blinking_after</c>, default 15). 0 = blink forever.
+    /// </summary>
+    public float CursorStopBlinkingAfter { get; set; } = 15f;
+
     public int ScrollbackLines { get; set; } = 10_000;
     public string Shell { get; set; } = DetectDefaultShell();
 

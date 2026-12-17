@@ -39,9 +39,20 @@ public sealed class ConPtySession : IDisposable
         string commandLine,
         short columns,
         short rows,
-        string? workingDirectory = null)
+        string? workingDirectory = null,
+        Action<byte[]>? onOutput = null,
+        Action<int>? onExited = null)
     {
         var session = new ConPtySession();
+        if (onOutput is not null)
+        {
+            session.OutputReceived += onOutput;
+        }
+        if (onExited is not null)
+        {
+            session.ProcessExited += onExited;
+        }
+
         try
         {
             session.Initialize(commandLine, columns, rows, workingDirectory);
@@ -89,16 +100,18 @@ public sealed class ConPtySession : IDisposable
             outputWriteSide.Dispose();
         }
 
-        SpawnProcess(commandLine, workingDirectory);
-
         _writerStream = new FileStream(_inputWriteHandle, FileAccess.Write, bufferSize: 4096, isAsync: false);
         _readerStream = new FileStream(_outputReadHandle, FileAccess.Read, bufferSize: 8192, isAsync: false);
 
+        // Start draining the output pipe before spawning the child so ultra-short-lived processes
+        // (e.g. `cmd.exe /c echo ...`) cannot exit before ReadLoop is actively reading.
         _readLoopTask = Task.Factory.StartNew(
             ReadLoop,
             _cts.Token,
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default);
+
+        SpawnProcess(commandLine, workingDirectory);
 
         _waitExitTask = Task.Factory.StartNew(
             WaitForExitLoop,
@@ -232,7 +245,7 @@ public sealed class ConPtySession : IDisposable
 
         try
         {
-            _readLoopTask?.Wait(TimeSpan.FromSeconds(2));
+            _readLoopTask?.Wait(TimeSpan.FromSeconds(5));
         }
         catch
         {

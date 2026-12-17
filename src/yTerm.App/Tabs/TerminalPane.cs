@@ -31,22 +31,25 @@ public sealed class TerminalPane : IDisposable
         int safeRows = Math.Max(1, rows);
 
         Session = new TerminalSession(safeCols, safeRows, scrollbackLines);
-        Pty = ConPtySession.Start(shellCommand, (short)safeCols, (short)safeRows);
-
         Session.ContentUpdated += () => ContentUpdated?.Invoke(this);
         Session.TitleChanged += title =>
         {
             Title = title;
             TitleChanged?.Invoke(this, title);
         };
-        Session.DeviceResponse += response => Pty.Write(response);
 
-        Pty.OutputReceived += bytes => Session.FeedBytes(bytes);
-        Pty.ProcessExited += exitCode =>
-        {
-            HasExited = true;
-            Exited?.Invoke(this, exitCode);
-        };
+        Pty = ConPtySession.Start(
+            shellCommand,
+            (short)safeCols,
+            (short)safeRows,
+            onOutput: bytes => Session.FeedBytes(bytes),
+            onExited: exitCode =>
+            {
+                HasExited = true;
+                Exited?.Invoke(this, exitCode);
+            });
+
+        Session.DeviceResponse += response => Pty.Write(response);
     }
 
     public void Resize(int columns, int rows)

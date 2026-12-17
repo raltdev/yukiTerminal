@@ -142,6 +142,13 @@ public static class KittyConfigParser
                 }
                 break;
 
+            case "cursor_stop_blinking_after":
+                if (TryParseFloat(value, out float stopBlink))
+                {
+                    config.CursorStopBlinkingAfter = Math.Max(0f, stopBlink);
+                }
+                break;
+
             case "scrollback_lines":
                 if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int sb))
                 {
